@@ -8,7 +8,7 @@
 
 ### 为什么要单独做插件
 
-DSH `0.2.1-rc.2` 的会话 API 只有归档（`workspace/archiveSession`）和取消归档，没有删除。归档只是把会话从侧栏隐藏，日志文件仍在磁盘上。本插件补上真正的删除。
+DSH（包括 `0.2.x` 与 `0.3.0`）的会话 API 只有归档（`workspace/archiveSession`）、取消归档与置顶，没有删除。归档只是把会话从侧栏隐藏，日志文件仍在磁盘上。本插件补上真正的删除。
 
 ### 功能
 
@@ -21,7 +21,7 @@ DSH `0.2.1-rc.2` 的会话 API 只有归档（`workspace/archiveSession`）和�
 1. **会话日志目录** `~/.dsh/sessions/<项目目录>/<会话 ID>/`
 2. **投影缓存** `~/.dsh/storages/session_projcache/sessions/<会话 ID>.json`
 3. **PRTS 检索数据** `~/.dsh/storages/prts_inv_*.json` 中 `sessionId` 指向该会话的文件
-4. **账目**：归档该 ID 并从工作区会话列表中摘除，避免残留条目
+4. **账目**：归档该 ID、取消置顶（若存在 `unpinSession`）并从所有工作区会话列表中摘除，避免残留条目
 
 ### 安全设计
 
@@ -30,6 +30,7 @@ DSH `0.2.1-rc.2` 的会话 API 只有归档（`workspace/archiveSession`）和�
 - **沙箱内删除**：`workspace-write` 模式下，以会话所属项目目录为沙箱根，只删 `<root>/<会话ID>/` 这一个目录
 - **路径校验**：目标目录必须以会话 ID 结尾、且父目录不等于自身，否则拒绝执行
 - **先删文件、后做账目**：文件删除失败时账目完全不变，不会留下「已隐藏但没删掉」的状态
+- **仅限宿主所有者**：在支持多 Peer / 远程连接的 DSH 0.3.0+ 中，校验认证 Peer 为 `owner`，拒绝非所有者访客调用删除接口
 - **幂等**：已删除的会话返回 `missing` 而不是报错
 
 ### 实现要点
@@ -75,15 +76,16 @@ dsh plugin --profile <profile 名> add "C:\Users\someone\Downloads\dsh-plugin-se
 
 ### 兼容性
 
-- 开发并验证于 DSH `0.2.1-rc.2`（desktop `0.2.1-rc.2`）
+- 已适配并验证于 DSH `0.2.1-rc.2` 与 `0.3.0-rc.1`（JSONL 存储后端）
 - **无第三方 npm 依赖**：Host 半只用 Node 内置模块（`node:fs/promises`、`node:path`、`node:os`）；Client 半只用平台模块表里的 `react`
 - 依赖 Host 服务：`webServer`、`shell`、`sessionPersistence`、`workspaceRegistry`、`sessions`
 - 依赖 Client 服务：`slots`、`sessions`、`locale`
 - Windows / Linux / macOS
 
 > DSH 版本差异：本插件依赖 `sidebar.workspaces.session.menu.item` 这个 slot 与
-> `sessionPersistence.list()/locate()` 的返回形状。若对方 DSH 版本明显不同而菜单项
-> 没出现，先确认这两处；插件本身不会因为版本不同而破坏 DSH 启动。
+> `sessionPersistence.list()` 返回的 `location`（旧版回退到 `locate()`）。仅支持默认
+> JSONL 会话持久化后端；若切换到 SQLite 后端会明确拒绝并返回 `unsupported-backend`。
+> 插件本身不会因为版本不同而破坏 DSH 启动。
 
 ### 已知限制
 
@@ -97,14 +99,14 @@ Adds the **Delete session** capability the DSH sidebar is missing: a "Delete ses
 
 ### Why a plugin
 
-DSH `0.2.1-rc.2` exposes archive (`workspace/archiveSession`) but no delete. Archiving only hides a session from the sidebar; its log stays on disk. This plugin performs the real removal.
+DSH (`0.2.x` and `0.3.0`) exposes archive (`workspace/archiveSession`), unarchive, and pin, but no delete. Archiving only hides a session from the sidebar; its log stays on disk. This plugin performs the real removal.
 
 ### What one delete removes
 
 1. The session log directory `~/.dsh/sessions/<project-dir>/<session-id>/`
 2. Its projection-cache record `~/.dsh/storages/session_projcache/sessions/<session-id>.json`
 3. Any PRTS investigation store under `~/.dsh/storages/prts_inv_*.json` whose `sessionId` names it
-4. Its accounting: the id is archived and detached from every Workspace
+4. Its accounting: the id is archived, unpinned (when `unpinSession` is available), and detached from every Workspace
 
 ### Safety
 
@@ -113,6 +115,7 @@ DSH `0.2.1-rc.2` exposes archive (`workspace/archiveSession`) but no delete. Arc
 - Removal runs inside the sandbox with the session's project directory as the `workspace-write` root, targeting exactly `<root>/<session-id>/`
 - Path guards: the target must end with the session id and must not be its own parent
 - Files are removed before any bookkeeping, so a failure never hides a session it did not delete
+- Owner-only on multi-peer hosts (DSH 0.3.0+): rejects non-owner authenticated peers with `403`
 - Idempotent: an already-deleted session reports `missing` rather than failing
 
 ### Implementation
@@ -136,7 +139,7 @@ Or manually:
 
 ### Compatibility
 
-Verified against DSH `0.2.1-rc.2`. Host services: `webServer`, `shell`, `sessionPersistence`, `workspaceRegistry`, `sessions`. Client services: `slots`, `sessions`, `locale`. Windows / Linux / macOS.
+Verified against DSH `0.2.1-rc.2` and `0.3.0-rc.1` (JSONL session persistence backend). Prefers `snapshot.location` from `sessionPersistence.list()` and falls back to `locate()` on older builds; non-JSONL backends (such as SQLite) return `unsupported-backend`. Host services: `webServer`, `shell`, `sessionPersistence`, `workspaceRegistry`, `sessions`. Client services: `slots`, `sessions`, `locale`. Windows / Linux / macOS.
 
 ### Known limitations
 

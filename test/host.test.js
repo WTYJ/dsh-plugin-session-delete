@@ -5,7 +5,15 @@ import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { describe, it } from 'node:test'
 
-import { apply, deleteSession, isInsideDirectory, isValidSessionId, removalCommand, resolveDshHome } from '../index.js'
+import {
+  apply,
+  deleteSession,
+  extractOutputText,
+  isInsideDirectory,
+  isValidSessionId,
+  removalCommand,
+  resolveDshHome,
+} from '../index.js'
 
 function createMockResponse() {
   let statusCode = 0
@@ -335,7 +343,13 @@ describe('deleteSession', () => {
       },
       shell: {
         resolve: (s) => s,
-        execute: async () => ({ result: async () => ({ exitCode: 1, sandbox: { denied: true }, stderr: 'EACCES' }) }),
+        execute: async () => ({
+          result: async () => ({
+            exitCode: 1,
+            sandbox: { denied: true },
+            stderr: { text: 'EACCES: sandbox denied', truncated: false },
+          }),
+        }),
       },
       workspaceRegistry: {
         archiveSession: async () => { archived = true },
@@ -346,7 +360,92 @@ describe('deleteSession', () => {
     const outcome = await deleteSession({ home, services, inFlight: new Set() }, 'sess-fail')
     assert.equal(outcome.status, 'failed')
     assert.equal(outcome.code, 'sandbox-denied')
+    assert.equal(outcome.detail, 'EACCES: sandbox denied')
     assert.equal(archived, false)
+  })
+
+  it('uses snapshot.location without calling locate() and unpins the session (DSH 0.3.0+)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsd-v030-test-'))
+    try {
+      const home = join(root, 'dsh-home')
+      const sessionId = 'sess-v030'
+      const sessionDir = join(home, 'sessions', 'proj-b', sessionId)
+      const logFile = join(sessionDir, 'log.jsonl.zst')
+      await mkdir(sessionDir, { recursive: true })
+      await writeFile(logFile, 'compressed-bytes')
+
+      const unpinned = []
+      const services = {
+        sessions: { get: () => undefined },
+        sessionPersistence: {
+          list: async () => [
+            {
+              header: { id: sessionId },
+              location: { kind: 'jsonl', path: logFile },
+              sizeBytes: 16,
+            },
+          ],
+          // No locate() method, matching DSH 0.3.0 SessionPersistence public contract
+        },
+        shell: {
+          resolve: (s) => s,
+          execute: async () => {
+            await rm(sessionDir, { recursive: true, force: true })
+            return { result: async () => ({ exitCode: 0, stderr: { text: '', truncated: false } }) }
+          },
+        },
+        workspaceRegistry: {
+          archiveSession: async () => { throw new Error('unknown session after removal') },
+          unpinSession: async (id) => unpinned.push(id),
+          list: () => [],
+        },
+      }
+
+      const outcome = await deleteSession({ home, services, inFlight: new Set() }, sessionId)
+      assert.equal(outcome.status, 'deleted')
+      assert.deepEqual(outcome.warnings, [])
+      assert.deepEqual(unpinned, [sessionId])
+      assert.equal(await exists(sessionDir), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses non-JSONL persistence backends (e.g. sqlite) with unsupported-backend', async () => {
+    const home = '/tmp/dsh-sqlite-test'
+    let shellCalled = false
+    const services = {
+      sessions: { get: () => undefined },
+      sessionPersistence: {
+        list: async () => [
+          {
+            header: { id: 'sess-sql' },
+            location: { kind: 'sqlite', path: join(home, 'sessions', 'sessions.sqlite') },
+          },
+        ],
+      },
+      shell: {
+        resolve: (s) => s,
+        execute: async () => {
+          shellCalled = true
+          return { result: async () => ({ exitCode: 0 }) }
+        },
+      },
+      workspaceRegistry: { archiveSession: async () => {}, list: () => [] },
+    }
+
+    const outcome = await deleteSession({ home, services, inFlight: new Set() }, 'sess-sql')
+    assert.deepEqual(outcome, { status: 'failed', code: 'unsupported-backend', detail: 'sqlite' })
+    assert.equal(shellCalled, false)
+  })
+})
+
+describe('extractOutputText', () => {
+  it('supports raw strings, CollectedOutput objects, and empty values', () => {
+    assert.equal(extractOutputText('plain err'), 'plain err')
+    assert.equal(extractOutputText({ text: 'collected err', truncated: false }), 'collected err')
+    assert.equal(extractOutputText({}), '')
+    assert.equal(extractOutputText(undefined), '')
   })
 })
 
@@ -435,5 +534,43 @@ describe('HTTP route security and validation', () => {
     await handler(createMockRequest({ body: { sessionId: 'valid-id' } }), resMissing)
     assert.equal(resMissing.result.status, 404)
     assert.equal(resMissing.result.body.code, 'missing')
+  })
+
+  it('rejects non-owner authenticated peers with 403 and allows owner peers (DSH 0.3.0+)', async () => {
+    const handler = mountRoute()
+    const resViewer = createMockResponse()
+    await handler(
+      createMockRequest({ body: { sessionId: 'valid-id' } }),
+      resViewer,
+      { principal: { kind: 'share-viewer' } },
+    )
+    assert.equal(resViewer.result.status, 403)
+    assert.equal(resViewer.result.body.code, 'forbidden')
+
+    // Desktop forwardWebRequest strips origin & sec-fetch-site and authenticates as owner
+    const resOwner = createMockResponse()
+    await handler(
+      createMockRequest({
+        headers: { origin: undefined, 'sec-fetch-site': undefined },
+        body: { sessionId: 'valid-id' },
+      }),
+      resOwner,
+      { principal: { kind: 'owner' } },
+    )
+    assert.equal(resOwner.result.status, 404)
+    assert.equal(resOwner.result.body.code, 'missing')
+  })
+
+  it('returns 501 for unsupported storage backends', async () => {
+    const handler = mountRoute({
+      sessionPersistence: {
+        list: async () => [{ header: { id: 'sql-1' }, location: { kind: 'sqlite', path: '/tmp/sessions.sqlite' } }],
+      },
+    })
+    const res = createMockResponse()
+    await handler(createMockRequest({ body: { sessionId: 'sql-1' } }), res, { principal: { kind: 'owner' } })
+    assert.equal(res.result.status, 501)
+    assert.equal(res.result.body.code, 'unsupported-backend')
+    assert.equal(res.result.body.detail, 'sqlite')
   })
 })

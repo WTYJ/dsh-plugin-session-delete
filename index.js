@@ -126,6 +126,20 @@ function sessionDirectory(path) {
 }
 
 /**
+ * Extract plain text from a shell stream value, supporting both raw strings
+ * (DSH 0.2.x) and `CollectedOutput` objects (`{ text }`, DSH 0.3.0+).
+ * @param {unknown} output - captured stderr/stdout value from `ShellRunResult`.
+ * @returns {string}
+ */
+export function extractOutputText(output) {
+  if (typeof output === 'string') return output
+  if (output !== null && typeof output === 'object' && typeof output.text === 'string') {
+    return output.text
+  }
+  return ''
+}
+
+/**
  * Quote one path for the shell command that removes it.
  *
  * Windows uses PowerShell's `Remove-Item -LiteralPath`, so only single quotes
@@ -421,10 +435,15 @@ export async function deleteSession(deps, sessionId) {
     /*
      * 2) Locate the stored log; no artifact means the session never
      *    materialized. `list()` yields snapshots shaped `{ header, revision,
-     *    formatStatus, sizeBytes }`, so the identity lives one level down; a
-     *    bare header is also accepted because older builds returned those.
+     *    formatStatus, sizeBytes, location? }`, so the identity lives one level
+     *    down; a bare header is also accepted because older builds returned
+     *    those. DSH 0.3.0+ publishes `snapshot.location` directly on the snapshot
+     *    and removed `locate()` from the public `SessionPersistence` contract,
+     *    so prefer `snapshot.location` and fall back to `locate(header)` only
+     *    when absent on older builds.
      */
     let header
+    let snapshotLocation
     let snapshotSize = 0
     try {
       const entries = await sessionPersistence.list()
@@ -434,6 +453,7 @@ export async function deleteSession(deps, sessionId) {
           return candidate?.id === sessionId
         })
         header = match?.header ?? match
+        snapshotLocation = match?.location
         if (typeof match?.sizeBytes === 'number' && Number.isFinite(match.sizeBytes) && match.sizeBytes > 0) {
           snapshotSize = Math.floor(match.sizeBytes)
         }
@@ -443,11 +463,16 @@ export async function deleteSession(deps, sessionId) {
     }
     if (header === undefined) return { status: 'missing' }
 
-    let location
-    try {
-      location = sessionPersistence.locate(header)
-    } catch (error) {
-      return { status: 'failed', code: 'locate-failed', detail: String(error?.message ?? error) }
+    let location = snapshotLocation
+    if (location === undefined && typeof sessionPersistence.locate === 'function') {
+      try {
+        location = sessionPersistence.locate(header)
+      } catch (error) {
+        return { status: 'failed', code: 'locate-failed', detail: String(error?.message ?? error) }
+      }
+    }
+    if (typeof location?.kind === 'string' && location.kind !== 'jsonl') {
+      return { status: 'failed', code: 'unsupported-backend', detail: location.kind }
     }
     const directory = sessionDirectory(location?.path ?? '')
     if (directory === '') return { status: 'failed', code: 'no-location' }
@@ -510,7 +535,7 @@ export async function deleteSession(deps, sessionId) {
       return {
         status: 'failed',
         code: denied ? 'sandbox-denied' : 'remove-failed',
-        detail: String(result?.stderr ?? '').slice(0, 500),
+        detail: extractOutputText(result?.stderr).slice(0, 500),
       }
     }
 
@@ -525,6 +550,14 @@ export async function deleteSession(deps, sessionId) {
       await workspaceRegistry.archiveSession(sessionId)
     } catch {
       /* Already archived, or the id is unknown to the registry: both are fine. */
+    }
+    try {
+      if (typeof workspaceRegistry.unpinSession === 'function') {
+        await workspaceRegistry.unpinSession(sessionId)
+      }
+    } catch (error) {
+      warn(error, 'workspace unpin')
+      warnings.push('workspace-unpin')
     }
     try {
       const workspaces = workspaceRegistry.list()
@@ -567,9 +600,13 @@ export function apply(ctx, config = {}) {
       ctx.webServer.register({
         kind: 'exact',
         path: DELETE_ROUTE,
-        handler: async (request, response) => {
+        handler: async (request, response, peer) => {
           if (request.method !== 'POST') {
             sendJson(response, 405, { ok: false, code: 'method-not-allowed' })
+            return
+          }
+          if (peer !== undefined && peer?.principal?.kind !== 'owner') {
+            sendJson(response, 403, { ok: false, code: 'forbidden' })
             return
           }
           const safety = checkRequestSafety(request)
@@ -614,8 +651,10 @@ export function apply(ctx, config = {}) {
             case 'missing':
               sendJson(response, 404, { ok: false, code: 'missing' })
               return
-            default:
-              sendJson(response, 500, { ok: false, code: outcome.code ?? 'unknown', detail: outcome.detail ?? '' })
+            default: {
+              const status = outcome.code === 'unsupported-backend' ? 501 : 500
+              sendJson(response, status, { ok: false, code: outcome.code ?? 'unknown', detail: outcome.detail ?? '' })
+            }
           }
         },
       }),

@@ -261,14 +261,18 @@ describe('client plugin', () => {
     disposeAll()
   })
 
-  it('maps network and in-progress errors to localized messages', async () => {
+  it('maps network, in-progress, forbidden, and unsupported-backend errors to localized messages', async () => {
     let mode = 'network'
     const fetchImpl = async () => {
       if (mode === 'network') throw new TypeError('Failed to fetch')
-      return { ok: false, json: async () => ({ ok: false, code: 'in-progress' }) }
+      if (mode === 'unsupported-backend') {
+        return { ok: false, json: async () => ({ ok: false, code: 'unsupported-backend', detail: 'sqlite' }) }
+      }
+      return { ok: false, json: async () => ({ ok: false, code: mode }) }
     }
 
-    const { openMenuDialog } = await loadClient({ fetchImpl, localeRef: { current: 'zh-CN' } })
+    const localeRef = { current: { active: 'zh', locales: [], revision: 0 } }
+    const { openMenuDialog } = await loadClient({ fetchImpl, localeRef })
     const { error, confirm } = openMenuDialog('sess-net', 'Net Test')
 
     await confirm.dispatch('click')
@@ -277,10 +281,18 @@ describe('client plugin', () => {
     mode = 'in-progress'
     await confirm.dispatch('click')
     assert.equal(error.textContent, '该会话正在删除中，请稍候。')
+
+    mode = 'forbidden'
+    await confirm.dispatch('click')
+    assert.equal(error.textContent, '无权执行删除操作（仅限宿主所有者）。')
+
+    mode = 'unsupported-backend'
+    await confirm.dispatch('click')
+    assert.equal(error.textContent, '当前会话存储后端暂不支持删除（仅支持 JSONL 存储）。 (sqlite)')
   })
 
-  it('updates language dynamically and cleans up open dialogs on plugin dispose', async () => {
-    const localeRef = { current: 'zh-CN' }
+  it('updates language dynamically (including DSH 0.3.0 LocaleSnapshot.active) and cleans up open dialogs on plugin dispose', async () => {
+    const localeRef = { current: { active: 'zh', locales: [], revision: 0 } }
     const { document, openMenuDialog, disposeAll } = await loadClient({
       fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
       localeRef,
@@ -289,10 +301,16 @@ describe('client plugin', () => {
     const first = openMenuDialog('sess-1', 'S1')
     assert.equal(first.title.textContent, '删除会话')
 
-    // Switch locale to English at runtime and open again (should also replace previous dialog)
-    localeRef.current = 'en-US'
+    // Switch locale to English using DSH 0.3.0 LocaleSnapshot shape ({ active })
+    localeRef.current = { active: 'en', locales: [], revision: 1 }
     const second = openMenuDialog('sess-2', 'S2')
     assert.equal(second.title.textContent, 'Delete session')
+    assert.equal(document.body.children.length, 1)
+
+    // Non-zh locales (e.g. ja) fall back to English, matching DSH locale fallback policy
+    localeRef.current = { active: 'ja', locales: [], revision: 2 }
+    const third = openMenuDialog('sess-3', 'S3')
+    assert.equal(third.title.textContent, 'Delete session')
     assert.equal(document.body.children.length, 1)
 
     // Disposing the plugin closes the open dialog and removes listeners
